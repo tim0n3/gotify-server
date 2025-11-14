@@ -1,74 +1,54 @@
-ARG BUILDKIT_SBOM_SCAN_CONTEXT=true
-# Suppress warning about invalid variable expansion
-ARG GO_VERSION=PLEASE_PROVIDE_GO_VERSION
-ARG DEBIAN=sid-slim
-
-# Hack to normalize platform to match the chosed build image
-# Get the gotify/build image tag
-ARG __TARGETPLATFORM_DASHES=${TARGETPLATFORM/\//-}
-ARG __TARGETPLATFORM_GO_NOTATION=${__TARGETPLATFORM_DASHES/arm\/v7/arm-7}
-
-# --- JS Builder ---
-
+# --- JS builder (unchanged) ---
 FROM --platform=${BUILDPLATFORM} node:24 AS js-builder
-
 ARG BUILD_JS=0
-
+WORKDIR /src/gotify
 COPY ./Makefile /src/gotify/Makefile
 COPY ./ui /src/gotify/ui
-
 RUN if [ "$BUILD_JS" = "1" ]; then \
-    (cd /src/gotify/ui && yarn install) && \
-    (cd /src/gotify && make build-js) \
+      (cd /src/gotify/ui && yarn install) && \
+      (cd /src/gotify && make build-js); \
     else \
-    mkdir -p /src/gotify/ui/build; \
+      mkdir -p /src/gotify/ui/build; \
     fi
 
-# --- Go Builder ---
+# --- Go builder on Alpine (musl) ---
+ARG GO_VERSION=1.25.3
+FROM --platform=${BUILDPLATFORM} golang:1.25.3-alpine AS builder
+WORKDIR /src/gotify
+# CGO needed for go-sqlite3
+ENV CGO_ENABLED=1
+RUN apk add --no-cache build-base git ca-certificates bash
+COPY . .
+COPY --from=js-builder /src/gotify/ui/build ./ui/build
+# build using the repo's Makefile rule
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/root/.cache/go-build \
+    LD_FLAGS="${LD_FLAGS}" \
+    make OUTPUT=/target/app/gotify-app _build_within_docker
 
-FROM --platform=${BUILDPLATFORM} gotify/build:${GO_VERSION}-${__TARGETPLATFORM_GO_NOTATION} AS builder
-
-ARG BUILDPLATFORM
-ARG TARGETPLATFORM
-ARG BUILD_JS=0
-ARG RUN_TESTS=0 # 0=never, 1=native only
-ARG LD_FLAGS=""
-ENV DEBIAN_FRONTEND=noninteractive
-
-RUN apt-get update && apt-get install -yq --no-install-recommends \
-    ca-certificates \
-    git
-
-COPY . /src/gotify
-COPY --from=js-builder /src/gotify/ui/build /ui-build
-
-RUN if [ "$BUILD_JS" = "1" ]; then \
-    cp -r --update /ui-build /src/gotify/ui/build; \
-    fi
-
-RUN cd /src/gotify && \
-    if [ "$RUN_TESTS" = "1" ] && [ "$BUILDPLATFORM" = "$TARGETPLATFORM" ]; then \
-    go test -v ./...; \
-    fi && \
-    LD_FLAGS=${LD_FLAGS} make OUTPUT=/target/app/gotify-app _build_within_docker
-
-FROM debian:${DEBIAN}
-
-# Build-time configurables
-ARG GOTIFY_SERVER_EXPOSE=80
-ENV GOTIFY_SERVER_PORT=$GOTIFY_SERVER_EXPOSE
-
-WORKDIR /app
-
-RUN export DEBIAN_FRONTEND=noninteractive && apt-get update && apt-get install -yq --no-install-recommends \
-    tzdata \
-    curl \
-    ca-certificates && \
+# Grab CA bundle for HTTPS calls from a full distro as a build artifact
+FROM debian:bookworm-slim AS certs
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && \
     rm -rf /var/lib/apt/lists/*
 
-HEALTHCHECK --interval=30s --timeout=5s --start-period=5s CMD curl --fail http://localhost:$GOTIFY_SERVER_PORT/health || exit 1
+# --- Final: alpine ---
+FROM alpine:3.22.2
+ARG GOTIFY_SERVER_EXPOSE=80
+ENV GOTIFY_SERVER_PORT=$GOTIFY_SERVER_EXPOSE
+WORKDIR /app
+
+RUN mkdir -p /app/data \
+&& chmod +rwx -R /app
+
+# Minimal runtime deps + healthcheck tools
+RUN apk add --no-cache ca-certificates curl jq tzdata
+
+COPY --from=builder /target/ /
 EXPOSE $GOTIFY_SERVER_EXPOSE
 
-COPY --from=builder /target /
+# In-container healthcheck using your jq check
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+  CMD sh -c 'curl -fsS --max-time 3 "http://localhost:${GOTIFY_SERVER_PORT:-80}/health" \
+    | jq -e ".health==\"green\" and .database==\"green\"" >/dev/null || exit 1'
 
 ENTRYPOINT ["./gotify-app"]
